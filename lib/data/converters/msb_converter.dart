@@ -10,6 +10,9 @@
 /// - Estrae **Genres + GenresSongs** in `period`.
 /// - Estrae **Tempos** primario per ogni song in `bpm`.
 /// - Output `backup.json` schema v3 compatibile con `BackupRepository.importBackup`.
+/// - I PDF vengono abbinati ai brani tramite l'Id scritto nel blob accanto a
+///   ogni file (formato .msb documentato dall'autore di MobileSheets), non
+///   in base all'ordine: un file mancante non sposta più i titoli.
 library;
 
 import 'dart:convert';
@@ -29,6 +32,7 @@ import 'package:uuid/uuid.dart';
 
 class _MsbSongRow {
   final int id;
+  final int fileId;
   final String title;
   final String? composerName;
   final String? keySignature;
@@ -48,6 +52,7 @@ class _MsbSongRow {
 
   _MsbSongRow({
     required this.id,
+    this.fileId = 0,
     required this.title,
     this.composerName,
     this.keySignature,
@@ -60,6 +65,26 @@ class _MsbSongRow {
     this.createdAt,
     this.updatedAt,
   });
+
+  bool get isPdf => originalPath.toLowerCase().endsWith('.pdf');
+
+  /// Copia con id e titolo diversi: per i brani MobileSheets composti da
+  /// più PDF, ogni file oltre il primo diventa un brano Noteton a sé.
+  _MsbSongRow asPart({required int id, required String title}) => _MsbSongRow(
+        id: id,
+        fileId: fileId,
+        title: title,
+        composerName: composerName,
+        keySignature: keySignature,
+        period: period,
+        bpm: bpm,
+        lastPage: 0,
+        totalPages: totalPages,
+        fileSize: fileSize,
+        originalPath: originalPath,
+        createdAt: createdAt,
+        updatedAt: updatedAt,
+      );
 }
 
 class _MsbSetlistRow {
@@ -105,11 +130,36 @@ class MsbConversionException implements Exception {
 // ─────────────────────────────────────────────────────────────────────────────
 
 final _sqliteMagic = Uint8List.fromList([
-  0x53, 0x51, 0x4c, 0x69, 0x74, 0x65, 0x20, 0x66, 0x6f, 0x72, 0x6d, 0x61,
-  0x74, 0x20, 0x33, 0x00,
+  0x53,
+  0x51,
+  0x4c,
+  0x69,
+  0x74,
+  0x65,
+  0x20,
+  0x66,
+  0x6f,
+  0x72,
+  0x6d,
+  0x61,
+  0x74,
+  0x20,
+  0x33,
+  0x00,
 ]);
 final _pdfMagic = Uint8List.fromList([0x25, 0x50, 0x44, 0x46, 0x2d]); // "%PDF-"
 final _pdfEof = Uint8List.fromList([0x25, 0x25, 0x45, 0x4f, 0x46]); // "%%EOF"
+
+/// Formato dei file dopo il database (documentato dall'autore di
+/// MobileSheets per il tool msb_unpack): per ogni brano
+///   8 byte magic `11deda2c5161659c`
+///   8 byte Id del brano (Songs.Id)
+///   per ogni file del brano (Files in ordine di Id, poi AudioFiles):
+///     8 byte lunghezza (0 = file non incluso o duplicato) + i dati
+/// e infine 8 byte `ff…ff` come fine file. Tutti gli interi sono big-endian.
+final _entryMagic =
+    Uint8List.fromList([0x11, 0xde, 0xda, 0x2c, 0x51, 0x61, 0x65, 0x9c]);
+final _eofSentinel = Uint8List.fromList(List.filled(8, 0xff));
 
 /// Trova l'ultima occorrenza di [pattern] in [data] entro `[start, end)`.
 /// Ritorna -1 se non trovata.
@@ -170,6 +220,21 @@ int _findNextValidPdfHeader(Uint8List data, int start) {
   }
 }
 
+/// Legge un intero big-endian a 64 bit (come `DataOutputStream.writeLong`
+/// di Java). Usa due letture a 32 bit per non dipendere da `getUint64`.
+int _readU64(Uint8List data, int offset) {
+  final bd = ByteData.sublistView(data, offset, offset + 8);
+  return (bd.getUint32(0) * 0x100000000) + bd.getUint32(4);
+}
+
+bool _bytesAt(Uint8List data, int offset, Uint8List pattern) {
+  if (offset < 0 || offset + pattern.length > data.length) return false;
+  for (var i = 0; i < pattern.length; i++) {
+    if (data[offset + i] != pattern[i]) return false;
+  }
+  return true;
+}
+
 (Uint8List, int) _extractSqliteBytes(Uint8List data) {
   final start = _findSequence(data, _sqliteMagic);
   if (start < 0) {
@@ -186,7 +251,13 @@ int _findNextValidPdfHeader(Uint8List data, int start) {
     throw const MsbConversionException(
         'Header SQLite riporta 0 pagine — backup non leggibile.');
   }
-  final size = pageSize * pageCount;
+  var size = pageSize * pageCount;
+  // Nel formato .msb il database è preceduto dalla sua lunghezza (8 byte).
+  // Se c'è ed è coerente, è più affidabile del calcolo pagine × dimensione.
+  if (start >= 8) {
+    final declared = _readU64(data, start - 8);
+    if (declared >= size && start + declared <= data.length) size = declared;
+  }
   final end = start + size;
   if (end > data.length) {
     throw const MsbConversionException(
@@ -208,8 +279,32 @@ String? _normalizeKey(String? raw) {
 
   // Già in formato Noteton?
   const valid = {
-    'C', 'C#', 'Db', 'D', 'Eb', 'E', 'F', 'F#', 'Gb', 'G', 'Ab', 'A', 'Bb', 'B',
-    'Cm', 'C#m', 'Dm', 'Ebm', 'Em', 'Fm', 'F#m', 'Gm', 'Abm', 'Am', 'Bbm', 'Bm',
+    'C',
+    'C#',
+    'Db',
+    'D',
+    'Eb',
+    'E',
+    'F',
+    'F#',
+    'Gb',
+    'G',
+    'Ab',
+    'A',
+    'Bb',
+    'B',
+    'Cm',
+    'C#m',
+    'Dm',
+    'Ebm',
+    'Em',
+    'Fm',
+    'F#m',
+    'Gm',
+    'Abm',
+    'Am',
+    'Bbm',
+    'Bm',
   };
   if (valid.contains(s)) return s;
 
@@ -248,6 +343,9 @@ DateTime? _epochMsToDateTime(int? epochMs) {
 // Query SQLite
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Una riga per ogni file (`Files`) di ogni brano, in ordine di `Files.Id`.
+/// Include anche i file non PDF (immagini, ChordPro, segnaposto): servono
+/// per allineare le voci del blob, che contengono tutti i file del brano.
 Future<List<_MsbSongRow>> _querySongs(Database db) async {
   // composerName: prima Composer, poi Artist (semantica MS: classico vs pop).
   // keySignature: dalla tabella Key tramite KeySongs.
@@ -259,6 +357,7 @@ Future<List<_MsbSongRow>> _querySongs(Database db) async {
       s.Title     AS title,
       s.LastPage  AS last_page,
       s.CreationDate AS creation_date,
+      f.Id        AS file_id,
       s.LastModified AS last_modified,
       f.Path      AS path,
       f.FileSize  AS file_size,
@@ -281,8 +380,6 @@ Future<List<_MsbSongRow>> _querySongs(Database db) async {
         WHERE t.SongId = s.Id ORDER BY t.TempoIndex LIMIT 1) AS tempo
     FROM Songs s
     JOIN Files f ON f.SongId = s.Id
-    WHERE LOWER(f.Path) LIKE '%.pdf'
-      AND f.FileSize > 0
     ORDER BY f.Id
   ''');
 
@@ -299,18 +396,18 @@ Future<List<_MsbSongRow>> _querySongs(Database db) async {
     }
     return _MsbSongRow(
       id: (r['song_id'] as int?) ?? 0,
+      fileId: (r['file_id'] as int?) ?? 0,
       title: ((r['title'] as String?)?.trim().isNotEmpty ?? false)
           ? (r['title'] as String)
           : 'Brano ${r['song_id']}',
-      composerName:
-          (composerName?.isNotEmpty ?? false) ? composerName : null,
+      composerName: (composerName?.isNotEmpty ?? false) ? composerName : null,
       keySignature: _normalizeKey(keyName),
       period: (genreName?.isNotEmpty ?? false) ? genreName : null,
       bpm: bpm,
       lastPage: (r['last_page'] as int?) ?? 0,
       totalPages: (r['total_pages'] as int?) ?? 0,
       fileSize: (r['file_size'] as int?) ?? 0,
-      originalPath: (r['path'] as String?) ?? '${r['song_id']}.pdf',
+      originalPath: (r['path'] as String?) ?? '',
       createdAt: _epochMsToDateTime(r['creation_date'] as int?),
       updatedAt: _epochMsToDateTime(r['last_modified'] as int?),
     );
@@ -323,8 +420,9 @@ Future<List<_MsbSetlistRow>> _querySetlists(Database db) async {
   final result = <_MsbSetlistRow>[];
   for (final r in setRows) {
     final id = r['Id'] as int;
-    final name =
-        ((r['Name'] as String?)?.trim().isNotEmpty ?? false) ? r['Name'] as String : 'Setlist $id';
+    final name = ((r['Name'] as String?)?.trim().isNotEmpty ?? false)
+        ? r['Name'] as String
+        : 'Setlist $id';
     final items = await db.rawQuery(
       'SELECT SongId FROM SetlistSong WHERE SetlistId = ? ORDER BY Id',
       [id],
@@ -363,7 +461,170 @@ Future<List<_MsbCollectionRow>> _queryCollections(Database db) async {
 
 typedef _ExtractResult = ({List<_MsbSongRow> songs, List<String> warnings});
 
-_ExtractResult _extractPdfs(
+/// File di ogni brano nel blob, nell'ordine in cui MobileSheets li ha
+/// scritti. `null` = lunghezza 0 (file non incluso o duplicato di un altro).
+typedef _MsbEntries = Map<int, List<Uint8List?>>;
+
+/// Legge le voci strutturate che seguono il database (vedi [_entryMagic]).
+/// Ritorna null se il backup non ha questo formato: in quel caso si usa
+/// l'estrazione euristica [_extractPdfsLegacy].
+({_MsbEntries entries, List<String> warnings})? _parseEntries(
+  Uint8List data,
+  int dbEnd,
+) {
+  final warnings = <String>[];
+  final entries = <int, List<Uint8List?>>{};
+  var pos = dbEnd;
+  if (!_bytesAt(data, pos, _entryMagic)) {
+    if (_bytesAt(data, pos, _eofSentinel)) {
+      return (entries: entries, warnings: warnings);
+    }
+    final found = _findSequence(data, _entryMagic, start: pos);
+    if (found < 0) return null;
+    pos = found;
+  }
+
+  while (pos + 8 <= data.length) {
+    if (_bytesAt(data, pos, _eofSentinel)) break;
+    if (!_bytesAt(data, pos, _entryMagic)) {
+      // Voce danneggiata: riparti dalla prossima intestazione valida.
+      final next = _findSequence(data, _entryMagic, start: pos + 1);
+      warnings
+          .add('Dati illeggibili a offset $pos: salto alla voce successiva.');
+      if (next < 0) break;
+      pos = next;
+      continue;
+    }
+    if (pos + 16 > data.length) break;
+    final songId = _readU64(data, pos + 8);
+    pos += 16;
+    final files = entries.putIfAbsent(songId, () => []);
+    while (pos + 8 <= data.length &&
+        !_bytesAt(data, pos, _entryMagic) &&
+        !_bytesAt(data, pos, _eofSentinel)) {
+      final len = _readU64(data, pos);
+      pos += 8;
+      if (len == 0) {
+        files.add(null);
+        continue;
+      }
+      if (len > data.length - pos) {
+        warnings.add('Backup troncato: il brano con id $songId è incompleto.');
+        pos = data.length;
+        break;
+      }
+      files.add(Uint8List.sublistView(data, pos, pos + len));
+      pos += len;
+    }
+  }
+  return (entries: entries, warnings: warnings);
+}
+
+/// Ripulisce il contenuto di un file del blob: parte dal vero header PDF e
+/// si ferma all'ultimo `%%EOF` (MobileSheets può accodare dati dopo il
+/// trailer). Ritorna null se non è un PDF.
+Uint8List? _trimPdf(Uint8List chunk) {
+  var start = 0;
+  if (!(_bytesAt(chunk, 0, _pdfMagic) && _isValidPdfHeader(chunk, 0))) {
+    start = _findNextValidPdfHeader(chunk, 0);
+    if (start < 0 || start > 1024) return null;
+  }
+  final eof = _findLastSequence(chunk, _pdfEof, start, chunk.length);
+  final end = eof < 0 ? chunk.length : eof + _pdfEof.length;
+  return Uint8List.sublistView(chunk, start, end);
+}
+
+/// Abbina i file del blob ai brani usando l'Id del brano scritto nel blob,
+/// quindi senza dipendere dall'ordine dei file: è ciò che evita di salvare
+/// uno spartito col titolo del brano precedente o successivo.
+_ExtractResult _extractPdfs(_MsbEntries entries, List<_MsbSongRow> rows) {
+  final warnings = <String>[];
+  final bySong = <int, List<_MsbSongRow>>{};
+  for (final r in rows) {
+    bySong.putIfAbsent(r.id, () => []).add(r);
+  }
+
+  // Byte assegnati a ogni riga file, e per percorso: due brani che usano lo
+  // stesso file hanno i dati solo nella prima voce (la seconda ha lunghezza 0).
+  final bytesFor = <_MsbSongRow, Uint8List>{};
+  final byPath = <String, Uint8List>{};
+
+  bySong.forEach((songId, files) {
+    final chunks = entries[songId] ?? const <Uint8List?>[];
+    final used = <int>{};
+    // 1. Per posizione: i file sono scritti nell'ordine di Files.Id.
+    for (var i = 0; i < files.length && i < chunks.length; i++) {
+      final chunk = chunks[i];
+      if (chunk == null) continue;
+      if (files[i].isPdf && _trimPdf(chunk) == null) continue;
+      bytesFor[files[i]] = chunk;
+      used.add(i);
+    }
+    // 2. PDF rimasti senza dati: cerca tra le voci non usate, prima per
+    //    dimensione esatta poi la prima che sia un PDF.
+    for (final f in files.where((f) => f.isPdf && !bytesFor.containsKey(f))) {
+      int? pick;
+      for (var i = 0; i < chunks.length; i++) {
+        final c = chunks[i];
+        if (used.contains(i) || c == null || _trimPdf(c) == null) continue;
+        if (c.length == f.fileSize) {
+          pick = i;
+          break;
+        }
+        pick ??= i;
+      }
+      if (pick != null) {
+        bytesFor[f] = chunks[pick]!;
+        used.add(pick);
+      }
+    }
+    for (final f in files) {
+      final b = bytesFor[f];
+      if (b != null && f.originalPath.isNotEmpty) {
+        byPath.putIfAbsent(f.originalPath, () => b);
+      }
+    }
+  });
+
+  var nextId = rows.fold<int>(0, (m, r) => r.id > m ? r.id : m) + 1;
+  final ok = <_MsbSongRow>[];
+  bySong.forEach((songId, files) {
+    final pdfs = files.where((f) => f.isPdf).toList();
+    final title = files.first.title;
+    if (pdfs.isEmpty) {
+      warnings.add('Saltato "$title": non contiene un PDF '
+          '(immagini, ChordPro o testo non sono ancora supportati).');
+      return;
+    }
+    var part = 0;
+    for (final f in pdfs) {
+      final raw = bytesFor[f] ?? byPath[f.originalPath];
+      final pdf = raw == null ? null : _trimPdf(raw);
+      if (pdf == null) {
+        warnings.add('Saltato "$title" (${p.basename(f.originalPath)}): '
+            'PDF non incluso nel backup (file collegato o mancante).');
+        continue;
+      }
+      part++;
+      final row =
+          part == 1 ? f : f.asPart(id: nextId++, title: '$title ($part)');
+      row.pdfBytes = pdf;
+      row.pdfSha256 = sha256.convert(pdf).toString();
+      ok.add(row);
+    }
+    if (part > 1) {
+      warnings.add('"$title" in MobileSheets ha $part PDF: '
+          'importati come brani separati.');
+    }
+  });
+
+  return (songs: ok, warnings: warnings);
+}
+
+/// Estrazione euristica per backup senza voci strutturate: cerca i PDF nel
+/// blob in ordine di `Files.Id`. Fragile (un file mancante sposta tutti i
+/// successivi), resta solo come ripiego.
+_ExtractResult _extractPdfsLegacy(
   Uint8List data,
   int dbEnd,
   List<_MsbSongRow> songs,
@@ -415,8 +676,7 @@ _ExtractResult _extractPdfs(
     }
 
     if (eofPos < 0) {
-      warnings.add(
-          'Saltato "${s.title}" (id=${s.id}): PDF senza trailer %%EOF '
+      warnings.add('Saltato "${s.title}" (id=${s.id}): PDF senza trailer %%EOF '
           'da offset $pdfStart. File corrotto o tracce non leggibili.');
       // Avanza comunque di fileSize per stare allineati al prossimo brano.
       cursor = pdfStart + (s.fileSize > 0 ? s.fileSize : _pdfMagic.length);
@@ -485,8 +745,8 @@ Uint8List _buildNtb({
     if (s.pdfBytes == null) continue;
     final stored = _safePdfFilename(s.originalPath, s.id, usedFilenames);
     s.storedFilename = stored;
-    archive.addFile(
-        ArchiveFile('pdfs/$stored', s.pdfBytes!.length, s.pdfBytes!));
+    archive
+        .addFile(ArchiveFile('pdfs/$stored', s.pdfBytes!.length, s.pdfBytes!));
     songsJson.add({
       'id': s.id,
       'title': s.title,
@@ -596,7 +856,7 @@ Future<MsbConversionResult> convertMsb(
     try {
       onProgress?.call('Lettura metadati brani…');
       songs = await _querySongs(db);
-      if (songs.isEmpty) {
+      if (!songs.any((s) => s.isPdf)) {
         throw const MsbConversionException(
             'Nessun brano PDF trovato nel database MobileSheets.');
       }
@@ -613,8 +873,28 @@ Future<MsbConversionResult> convertMsb(
     } catch (_) {}
   }
 
-  onProgress?.call('Estrazione PDF (${songs.length} brani)…');
-  final extracted = _extractPdfs(data, dbEnd, songs);
+  onProgress?.call(
+      'Estrazione PDF (${songs.map((s) => s.id).toSet().length} brani)…');
+  final parsed = _parseEntries(data, dbEnd);
+  final _ExtractResult extracted;
+  if (parsed != null) {
+    final matched = _extractPdfs(parsed.entries, songs);
+    extracted = (
+      songs: matched.songs,
+      warnings: [...parsed.warnings, ...matched.warnings],
+    );
+  } else {
+    final seen = <int>{};
+    final legacy = _extractPdfsLegacy(
+      data,
+      dbEnd,
+      songs.where((s) => s.isPdf && s.fileSize > 0).toList(),
+    );
+    extracted = (
+      songs: legacy.songs.where((s) => seen.add(s.id)).toList(),
+      warnings: legacy.warnings,
+    );
+  }
   if (extracted.songs.isEmpty) {
     throw const MsbConversionException(
         'Nessun PDF estratto. I file potrebbero essere "collegati" non inclusi nel backup.');
@@ -637,12 +917,10 @@ Future<MsbConversionResult> convertMsb(
     ntbPath: ntbPath,
     songsImported: extracted.songs.length,
     setlistsImported: setlists.where((s) {
-      return s.songIds.any((id) =>
-          extracted.songs.any((es) => es.id == id));
+      return s.songIds.any((id) => extracted.songs.any((es) => es.id == id));
     }).length,
     collectionsImported: collections.where((c) {
-      return c.songIds.any((id) =>
-          extracted.songs.any((es) => es.id == id));
+      return c.songIds.any((id) => extracted.songs.any((es) => es.id == id));
     }).length,
     warnings: extracted.warnings,
   );
