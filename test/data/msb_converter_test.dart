@@ -62,14 +62,21 @@ class MsbSong {
   int get fileSize => pdf.length + trailer.length;
 }
 
-/// Costruisce un `.msb` sintetico con la stessa struttura di quelli reali:
-/// intestazione opaca, database SQLite, poi i file dei brani uno dopo
-/// l'altro, ciascuno lungo esattamente `FileSize` byte.
-Future<String> buildMsb(
+/// File aggiuntivo di un brano (secondo PDF, immagine, …).
+class MsbExtraFile {
+  final int songId;
+  final String path;
+  final List<int> bytes;
+  MsbExtraFile(this.songId, this.path, this.bytes);
+}
+
+/// Crea il database MobileSheets e ne ritorna i byte.
+Future<List<int>> buildMsDb(
   String dir,
   List<MsbSong> songs, {
   Map<String, List<int>> setlists = const {},
   Map<String, List<int>> collections = const {},
+  List<MsbExtraFile> extraFiles = const [],
 }) async {
   final dbPath = p.join(dir, 'ms_${DateTime.now().microsecondsSinceEpoch}.db');
   final db = await databaseFactoryFfi.openDatabase(dbPath);
@@ -141,11 +148,32 @@ Future<String> buildMsb(
       await db.insert('CollectionSong', {'CollectionId': id, 'SongId': songId});
     }
   }
+  for (final e in extraFiles) {
+    await db.insert('Files', {
+      'SongId': e.songId,
+      'Path': e.path,
+      'FileSize': e.bytes.length,
+      'SourceFilePageCount': 1,
+    });
+  }
   await db.close();
+  return File(dbPath).readAsBytes();
+}
 
+/// Costruisce un `.msb` sintetico "opaco": intestazione sconosciuta,
+/// database SQLite, poi i file dei brani uno dopo l'altro, ciascuno lungo
+/// esattamente `FileSize` byte. Esercita l'estrazione euristica di ripiego.
+Future<String> buildMsb(
+  String dir,
+  List<MsbSong> songs, {
+  Map<String, List<int>> setlists = const {},
+  Map<String, List<int>> collections = const {},
+}) async {
+  final dbBytes =
+      await buildMsDb(dir, songs, setlists: setlists, collections: collections);
   final blob = BytesBuilder()
     ..add(utf8.encode('MSB-HEADER-OPACO'))
-    ..add(await File(dbPath).readAsBytes());
+    ..add(dbBytes);
   for (final s in songs.where((s) => s.embedded)) {
     blob
       ..add(s.pdf)
@@ -155,6 +183,65 @@ Future<String> buildMsb(
   await File(msbPath).writeAsBytes(blob.toBytes());
   return msbPath;
 }
+
+List<int> _u64(int v) => (ByteData(8)
+      ..setUint32(0, v ~/ 0x100000000)
+      ..setUint32(4, v % 0x100000000))
+    .buffer
+    .asUint8List();
+
+/// Costruisce un `.msb` nel formato reale di MobileSheets (versione 4):
+/// magic, impostazioni, database preceduto dalla lunghezza, poi per ogni
+/// brano `11deda2c5161659c` + Id brano + (lunghezza + dati) per ogni file,
+/// e il terminatore `ff…ff`. [order] è l'ordine dei brani nel blob, che non
+/// coincide per forza con quello del database. I brani con `embedded: false`
+/// hanno lunghezza 0, come i file collegati o duplicati.
+Future<String> buildRealMsb(
+  String dir,
+  List<MsbSong> songs, {
+  List<int>? order,
+  List<MsbExtraFile> extraFiles = const [],
+}) async {
+  final dbBytes = await buildMsDb(dir, songs, extraFiles: extraFiles);
+  final pref = utf8.encode('<?xml version="1.0"?>\n<map />\n');
+  final blob = BytesBuilder()
+    ..add([0x49, 0x96, 0x02, 0xd5])
+    ..add([0, 0, 0, 1])
+    ..add([0, 7])
+    ..add(utf8.encode('default'))
+    ..add(_u64(pref.length))
+    ..add(pref)
+    ..add(_u64(dbBytes.length))
+    ..add(dbBytes);
+  final byId = {for (final s in songs) s.id: s};
+  for (final id in order ?? songs.map((s) => s.id)) {
+    final s = byId[id]!;
+    blob
+      ..add([0x11, 0xde, 0xda, 0x2c, 0x51, 0x61, 0x65, 0x9c])
+      ..add(_u64(id));
+    if (s.embedded) {
+      blob
+        ..add(_u64(s.fileSize))
+        ..add(s.pdf)
+        ..add(s.trailer);
+    } else {
+      blob.add(_u64(0));
+    }
+    for (final e in extraFiles.where((e) => e.songId == id)) {
+      blob
+        ..add(_u64(e.bytes.length))
+        ..add(e.bytes);
+    }
+  }
+  blob.add(List.filled(8, 0xff));
+  final msbPath = p.join(dir, 'backup_reale.msb');
+  await File(msbPath).writeAsBytes(blob.toBytes());
+  return msbPath;
+}
+
+/// Contenuto testuale di un PDF estratto nel `.ntb`.
+String pdfText(Archive archive, String filePath) =>
+    utf8.decode(archive.findFile('pdfs/$filePath')!.content as List<int>);
 
 /// Legge il `backup.json` dal `.ntb` prodotto dalla conversione.
 ({Map<String, dynamic> json, Archive archive}) readNtb(String path) {
@@ -314,6 +401,112 @@ void main() {
         throwsA(isA<MsbConversionException>()
             .having((e) => e.message, 'message', contains('Nessun brano'))),
       );
+    });
+  });
+
+  group('convertMsb con il formato reale', () {
+    test('abbina i PDF ai titoli anche se l\'ordine nel blob è diverso',
+        () async {
+      final songs = [
+        MsbSong(id: 1, title: 'Alba', trailer: utf8.encode('annot')),
+        MsbSong(id: 2, title: 'Collegato', embedded: false),
+        MsbSong(id: 3, title: 'Sera'),
+        MsbSong(id: 4, title: 'Notte'),
+      ];
+      final msb =
+          await buildRealMsb(paths.temporaryPath, songs, order: [4, 2, 1, 3]);
+
+      final result = await convertMsb(msb);
+
+      expect(result.songsImported, 3);
+      final ntb = readNtb(result.ntbPath);
+      for (final s in (ntb.json['songs'] as List).cast<Map>()) {
+        expect(pdfText(ntb.archive, s['filePath'] as String),
+            contains('contenuto ${s['title']} '));
+        expect(
+            pdfText(ntb.archive, s['filePath'] as String), endsWith('%%EOF'));
+      }
+      expect(result.warnings.single, contains('Saltato "Collegato"'));
+    });
+
+    test('un file mancante a metà non sposta i titoli successivi', () async {
+      final songs = [
+        for (var i = 1; i <= 6; i++)
+          MsbSong(id: i, title: 'Brano$i', embedded: i != 3),
+      ];
+      final msb = await buildRealMsb(paths.temporaryPath, songs);
+
+      final result = await convertMsb(msb);
+
+      expect(result.songsImported, 5);
+      final ntb = readNtb(result.ntbPath);
+      final titles = <String>[];
+      for (final s in (ntb.json['songs'] as List).cast<Map>()) {
+        titles.add(s['title'] as String);
+        expect(pdfText(ntb.archive, s['filePath'] as String),
+            contains('contenuto ${s['title']} '));
+      }
+      expect(titles, ['Brano1', 'Brano2', 'Brano4', 'Brano5', 'Brano6']);
+    });
+
+    test('due brani che usano lo stesso PDF lo ricevono entrambi', () async {
+      final shared = _samplePdf('Condiviso');
+      final songs = [
+        MsbSong(id: 1, title: 'Versione A', path: '/sd/x.pdf', pdf: shared),
+        MsbSong(
+            id: 2,
+            title: 'Versione B',
+            path: '/sd/x.pdf',
+            pdf: shared,
+            embedded: false),
+      ];
+      final msb = await buildRealMsb(paths.temporaryPath, songs);
+
+      final result = await convertMsb(msb);
+
+      expect(result.songsImported, 2);
+      expect(result.warnings, isEmpty);
+    });
+
+    test('un brano con più PDF diventa più brani', () async {
+      final msb = await buildRealMsb(
+        paths.temporaryPath,
+        [MsbSong(id: 7, title: 'Suite'), MsbSong(id: 8, title: 'Dopo')],
+        extraFiles: [MsbExtraFile(7, '/sd/suite2.pdf', _samplePdf('parte2'))],
+      );
+
+      final result = await convertMsb(msb);
+
+      expect(result.songsImported, 3);
+      final ntb = readNtb(result.ntbPath);
+      final byTitle = {
+        for (final s in (ntb.json['songs'] as List).cast<Map>()) s['title']: s,
+      };
+      expect(byTitle.keys, containsAll(['Suite', 'Suite (2)', 'Dopo']));
+      expect(pdfText(ntb.archive, byTitle['Suite (2)']!['filePath'] as String),
+          contains('contenuto parte2 '));
+      expect(pdfText(ntb.archive, byTitle['Dopo']!['filePath'] as String),
+          contains('contenuto Dopo '));
+      expect(byTitle['Suite (2)']!['id'], isNot(anyOf(7, 8)));
+    });
+
+    test('segnala i brani fatti solo di immagini', () async {
+      final msb = await buildRealMsb(
+        paths.temporaryPath,
+        [
+          MsbSong(
+              id: 1,
+              title: 'Foto',
+              path: '/sd/foto.jpg',
+              pdf: List.filled(300, 7)),
+          MsbSong(id: 2, title: 'Pdf')
+        ],
+      );
+
+      final result = await convertMsb(msb);
+
+      expect(result.songsImported, 1);
+      expect(result.warnings.single, contains('Saltato "Foto"'));
     });
   });
 
